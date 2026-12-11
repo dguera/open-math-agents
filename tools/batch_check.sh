@@ -508,6 +508,11 @@ alone_mem() { local m=${CHECK_MEM_ALONE:-13G}
 # with whoever filed first. One pick in three takes the group with the freshest head (new submissions are answered in
 # minutes), one the freshest group among heads older than the census (those check-proof never answered), the third
 # the group with the oldest pull request (the backlog drains in filing order).
+# An earlier pull request this checker answered whose verdict the merger has not given yet (done.tsv, no
+# pr.<n>.<head> receipt in reviewed.tsv) keeps its file's turn: its later copies wait. A verdict lost on the way
+# (30 Nov - 1 Dec: about 3,950 open heads) otherwise dropped the first filing out of its group, and later copies of
+# the same proof were checked and merged first. The census lists such a head in recheck.tsv after 6 hours, and it is
+# then checked again in its place. Without a merger receipt snapshot (empty reviewed.tsv) nothing is held.
 
 # All 64 shards: until 30 Nov shards 32-63 still fetched every open pull request's merge ref by name (about 35,000,
 # 100 per fetch) before their first pick. That took 66-85 minutes of their 90 (shard 35 at 12:22: 79 minutes, one PR
@@ -712,7 +717,30 @@ describe() {
        END {if (report) print "batch: left " skipped+0 " verified merge refs to their owning shards" > "/dev/stderr"}' \
     "$reviewed" "$BC/rej.tsv" "$BC/meta.tsv" "$other" "$exact" "$heads" "$BC/open.txt" > "$BC/new.txt"
   if [[ -n "$report" ]]; then touch "$BC/routes.logged"; fi
+  describe_window
   describe_pending
+}
+
+DESCRIBE_MORE=0
+# At most BATCH_DESCRIBE_MAX rows a pass, oldest pull requests first (open.txt is sorted by number), so a shard starts
+# checking minutes after it starts instead of after describing every open pull request (9 Dec, run 48288171286: ~22,600
+# merge refs per shard, the describe pass reached the job deadline 47 min in, one check per shard). The next pass (every
+# 10 minutes, read_open_refs) takes the next rows; rows tried once wait until every row has had its turn, so rows that
+# cannot be fetched never hold the window. 0: everything at once, as before.
+describe_window() {
+  local max=${BATCH_DESCRIBE_MAX:-1200} tried="$BC/describe_tried.txt"
+  DESCRIBE_MORE=0
+  [[ $max =~ ^[0-9]{1,6}$ ]] || max=1200
+  (( max > 0 )) && [[ -s $BC/new.txt ]] && (( $(wc -l < "$BC/new.txt") > max )) || return 0
+  touch "$tried" || return 0
+  awk 'FILENAME == ARGV[1] {t[$0] = 1; next} !(($1 " " $3) in t)' "$tried" "$BC/new.txt" > "$BC/new_window.txt" || return 0
+  if [[ ! -s $BC/new_window.txt ]]; then   # every row had its turn: start the round again
+    : > "$tried"; cp "$BC/new.txt" "$BC/new_window.txt" || return 0
+  fi
+  log "batch: describing the oldest $max of $(wc -l < "$BC/new_window.txt") open merge refs not tried yet this round"
+  if (( $(wc -l < "$BC/new_window.txt") > max )); then DESCRIBE_MORE=1; fi
+  head -n "$max" "$BC/new_window.txt" > "$BC/new.txt.w" && mv "$BC/new.txt.w" "$BC/new.txt" &&
+    awk '{print $1 " " $3}' "$BC/new.txt" >> "$tried"
 }
 
 describe_pending() {
@@ -878,7 +906,8 @@ def rows(name, k):
 meta = {r[0]: r for r in rows("meta.tsv", 4)}
 recheck = {tuple(r[:3]) for r in rows("recheck.tsv", 3)}
 recheck_heads = {tuple(r[:2]) for r in recheck}
-done = {(r[0], r[1]) for r in rows("done.tsv", 2) if tuple(r[:3]) not in recheck}
+answered = {(r[0], r[1]) for r in rows("done.tsv", 2) if tuple(r[:3]) not in recheck}
+done = set(answered)
 reviewed = {(r[0], r[1]) for r in rows("reviewed.tsv", 2)}
 done.update(reviewed)
 done.update((r[0], r[1]) for r in rows("rej.tsv", 2))
@@ -889,6 +918,7 @@ recent = {(p, h, path) for p, h, ts, path, *_ in rows("recent-accepts.tsv", 4)
           if len(ts) == 10 and ts.isascii() and ts.isdecimal() and 0 <= now - int(ts) < 600}
 groups = {}
 waiting = {}
+unreported = {}
 for p, h, m in rows("open.txt", 3):
     d = meta.get(m)
     if not d or d[1] != h or d[5] != "1":
@@ -898,6 +928,9 @@ for p, h, m in rows("open.txt", 3):
         if (p, h, key) in recent and (p, h) not in reviewed:
             pr = int(p)
             waiting[key] = min(pr, waiting.get(key, pr))
+        if reviewed and (p, h) in answered and (p, h) not in reviewed:
+            pr = int(p)
+            unreported[key] = min(pr, unreported.get(key, pr))
         continue
     if zlib.crc32(key.encode()) % shards != shard:
         continue
@@ -911,6 +944,8 @@ for key, items in groups.items():
     p, h, m, _ = items[0]
     if (str(p), h) in deferred:
         continue   # an uncertain first filing still holds its place
+    if key in unreported and unreported[key] < p:
+        continue   # an earlier filing answered here still waits for its verdict: it keeps its place
     cands.append((max(i[3] for i in items), p, h, m))
     if key in waiting and waiting[key] < p:
         sibling_wait.add(p)
@@ -1149,12 +1184,14 @@ worker() {
     # every 10 minutes: each listing is ~220k refs (~14 MB) per shard. 1 Dec: 15 s made ~70 full listings a minute,
     # 60 s still ~64 with every shard running, while GitHub was failing and ~20 pull requests an hour were opened.
     if [ $(( NOW - LAST_REFS )) -ge 600 ]; then
-      LAST_REFS=$NOW
       if read_open_refs; then describe; fi
+      LAST_REFS=$(date -u +%s)   # after the pass: a long describe is still followed by a full checking interval
     fi
     local PICK P H M
     PICK=$(pick "$PICKS")
     if [ -z "$PICK" ]; then
+      # rows of this round not described yet (describe_window): the next window now, from the same listing
+      if (( DESCRIBE_MORE )); then describe; continue; fi
       if (( degraded )) && [ "$(busy)" = 0 ]; then break; fi
       sleep 5; continue
     fi
